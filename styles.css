@@ -35,11 +35,6 @@
   cursor: pointer !important;
 }
 
-/* Travar scroll da página enquanto o modo de seleção está ativo */
-.domnodeshot-no-scroll {
-  overflow: hidden !important;
-}
-
 .domnodeshot-editor-backdrop {
   position: fixed !important;
   inset: 0 !important;

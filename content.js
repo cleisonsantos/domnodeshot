@@ -20,7 +20,7 @@ let pendingFrameOffsetRequests = new Map();
 let frameOffsetRoutes = new Map();
 
 const CURSOR_CLASS = "domnodeshot-cursor";
-const NO_SCROLL_CLASS = "domnodeshot-no-scroll";
+let pointerPosition = null;
 const OVERLAY_CLASS = "domnodeshot-overlay";
 const OVERLAY_LABEL_CLASS = "domnodeshot-overlay-label";
 const EDITOR_BLUR_RADIUS = 24;
@@ -55,8 +55,7 @@ function setActive(next) {
   active = next;
 
   if (active) {
-    document.documentElement.classList.add(CURSOR_CLASS, NO_SCROLL_CLASS);
-    document.body?.classList.add(NO_SCROLL_CLASS);
+    document.documentElement.classList.add(CURSOR_CLASS);
 
     ensureOverlay();
 
@@ -74,8 +73,8 @@ function setActive(next) {
     window.removeEventListener("scroll", onViewportChange, true);
     window.removeEventListener("resize", onViewportChange, true);
 
-    document.documentElement.classList.remove(CURSOR_CLASS, NO_SCROLL_CLASS);
-    document.body?.classList.remove(NO_SCROLL_CLASS);
+    document.documentElement.classList.remove(CURSOR_CLASS);
+    pointerPosition = null;
     clearHighlight();
 
     console.log("[DOM Selector] Modo de seleção DESATIVADO.");
@@ -98,14 +97,19 @@ function ensureOverlay() {
 function onMouseMove(ev) {
   if (!active) return;
 
+  pointerPosition = { clientX: ev.clientX, clientY: ev.clientY };
   const el = getSelectableElementAt(ev.clientX, ev.clientY);
   if (!el) return;
 
   highlight(el);
 }
 
-function onViewportChange() {
+function onViewportChange(event) {
   if (!active || !currentEl) return;
+  if (event.type === "scroll" && pointerPosition) {
+    onMouseMove(pointerPosition);
+    return;
+  }
   updateOverlayForElement(currentEl);
 }
 
@@ -193,6 +197,29 @@ function getCaptureActionFromEvent(ev, { allowEditor = false } = {}) {
   return "copy-image";
 }
 
+// O CDP captura além da janela, mas respeita o recorte de cada painel interno.
+function expandScrollPanels(el, panels) {
+  for (let panel = el; panel && panel !== document.scrollingElement; panel = panel.parentElement) {
+    const css = getComputedStyle(panel);
+    if (css.overflowY !== "auto" && css.overflowY !== "scroll") continue;
+    const extra = panel.scrollHeight - panel.clientHeight;
+    if (extra <= 0) continue;
+
+    const target = el.getBoundingClientRect();
+    const top = panel.getBoundingClientRect().top + panel.clientTop;
+    if (panel !== el && target.top >= top && target.bottom <= top + panel.clientHeight) continue;
+
+    panels.push({
+      panel,
+      minHeight: panel.style.minHeight,
+      priority: panel.style.getPropertyPriority("min-height"),
+      scrollTop: panel.scrollTop
+    });
+    // min-height prevalece sobre height e max-height, inclusive em layouts flex.
+    panel.style.setProperty("min-height", `${parseFloat(css.height) + extra}px`, "important");
+  }
+}
+
 async function performCaptureAction(el, { action = "copy-image" } = {}) {
   const outerHTML = el.outerHTML;
   const tag = el.tagName.toLowerCase();
@@ -219,35 +246,39 @@ async function performCaptureAction(el, { action = "copy-image" } = {}) {
     return;
   }
 
-  const r = el.getBoundingClientRect();
-  const absoluteRect = await getAbsoluteViewportRect({
-    x: r.left,
-    y: r.top,
-    width: r.width,
-    height: r.height
-  });
-  const pageRect = {
-    x: absoluteRect.x + absoluteRect.topScrollX,
-    y: absoluteRect.y + absoluteRect.topScrollY,
-    width: absoluteRect.width,
-    height: absoluteRect.height
-  };
-  const viewportRect = {
-    x: absoluteRect.x,
-    y: absoluteRect.y,
-    width: absoluteRect.width,
-    height: absoluteRect.height
-  };
-  const preferVisibleTab = isRectFullyInsideViewport(viewportRect);
-
-  const baseName = `${tag}${el.id ? "-" + el.id : ""}-${Date.now()}`;
-
   setActive(false);
   ext.runtime.sendMessage({ type: "SELECTION_DEACTIVATED", keepCss: action === "editor" });
   await waitForNextPaint();
 
+  const baseName = `${tag}${el.id ? "-" + el.id : ""}-${Date.now()}`;
+
   let imageResult = null;
+  const panels = [];
   try {
+    expandScrollPanels(el, panels);
+    if (panels.length) await waitForNextPaint();
+
+    const r = el.getBoundingClientRect();
+    const absoluteRect = await getAbsoluteViewportRect({
+      x: r.left,
+      y: r.top,
+      width: r.width,
+      height: r.height
+    });
+    const pageRect = {
+      x: absoluteRect.x + absoluteRect.topScrollX,
+      y: absoluteRect.y + absoluteRect.topScrollY,
+      width: absoluteRect.width,
+      height: absoluteRect.height
+    };
+    const viewportRect = {
+      x: absoluteRect.x,
+      y: absoluteRect.y,
+      width: absoluteRect.width,
+      height: absoluteRect.height
+    };
+    const preferVisibleTab = isRectFullyInsideViewport(viewportRect);
+
     imageResult = await ext.runtime.sendMessage({
       type: "CAPTURE_ELEMENT_CDP",
       pageRect,
@@ -260,6 +291,13 @@ async function performCaptureAction(el, { action = "copy-image" } = {}) {
     });
   } catch (err) {
     imageResult = { ok: false, error: String(err) };
+  } finally {
+    for (const { panel, minHeight, priority } of panels) {
+      panel.style.setProperty("min-height", minHeight, priority);
+    }
+    for (const { panel, scrollTop } of panels) {
+      panel.scrollTo({ top: scrollTop, behavior: "instant" });
+    }
   }
 
   let copied = false;
@@ -1267,8 +1305,6 @@ async function onKeyDownCapture(ev) {
 }
 
 function highlight(el) {
-  if (currentEl === el) return;
-
   currentEl = el;
   updateOverlayForElement(currentEl);
 }

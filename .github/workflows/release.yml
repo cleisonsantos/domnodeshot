@@ -63,17 +63,19 @@ jobs:
             echo "Chrome Web Store publish skipped. Configure repository secrets first."
             exit 0
           fi
-          ACCESS_TOKEN=$(curl -s https://oauth2.googleapis.com/token \
+          TOKEN_RESPONSE=$(curl -sS https://oauth2.googleapis.com/token \
             -d client_id="$CHROME_CLIENT_ID" \
             -d client_secret="$CHROME_CLIENT_SECRET" \
             -d refresh_token="$CHROME_REFRESH_TOKEN" \
-            -d grant_type=refresh_token | jq -r '.access_token')
+            -d grant_type=refresh_token)
+          ACCESS_TOKEN=$(jq -r '.access_token // empty' <<< "$TOKEN_RESPONSE")
 
           if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
-            echo "Failed to obtain OAuth access token"
+            jq -r '.error // "Failed to obtain OAuth access token"' <<< "$TOKEN_RESPONSE"
             exit 1
           fi
 
+          echo "::add-mask::$ACCESS_TOKEN"
           UPLOAD_RESPONSE=$(curl -s -X PUT \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             -H "x-goog-api-version: 2" \
@@ -95,7 +97,7 @@ jobs:
 
           echo "$PUBLISH_RESPONSE" | jq .
           PUBLISH_STATUS=$(echo "$PUBLISH_RESPONSE" | jq -r '.status[0] // empty')
-          if [ "$PUBLISH_STATUS" != "OK" ]; then
+          if [ "$PUBLISH_STATUS" != "OK" ] && [ "$PUBLISH_STATUS" != "PENDING_REVIEW" ]; then
             echo "Chrome Web Store publish failed"
             exit 1
           fi

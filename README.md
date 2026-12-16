@@ -93,9 +93,10 @@ direta de um ZIP não assinado. Para testar localmente no Zen, use o mesmo fluxo
 de `about:debugging` e carregue o `manifest.json`; para distribuição normal, envie
 o ZIP ao Firefox Add-ons para assinatura da Mozilla.
 
-O Firefox não implementa a API `debugger` do Chrome. Por isso, nessa versão a
-captura de imagem usa `tabs.captureVisibleTab`: elementos totalmente visíveis são
-recortados normalmente, mas conteúdo fora do viewport não entra na captura.
+Para elementos fora da área visível, o Firefox usa `tabs.captureTab` com as
+coordenadas do elemento. No Chrome, a extensão pode rolar a página durante a
+captura e restaurar a posição inicial ao terminar.
+
 
 ---
 

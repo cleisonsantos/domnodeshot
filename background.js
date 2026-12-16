@@ -13,6 +13,12 @@ ext.commands.onCommand.addListener(async (command) => {
   if (command !== "toggle-selector") return;
 
   const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
+  await toggleSelector(tab);
+});
+
+ext.action?.onClicked.addListener(toggleSelector);
+
+async function toggleSelector(tab) {
   if (!tab?.id) return;
 
   // Páginas internas dos navegadores não permitem injeção.
@@ -58,7 +64,7 @@ ext.commands.onCommand.addListener(async (command) => {
   } catch (err) {
     console.warn("Falha ao alternar modo de seleção:", err);
   }
-});
+}
 
 // Mensagens vindas do content script:
 // - SELECTION_DEACTIVATED: apenas sincroniza estado e remove CSS
@@ -164,10 +170,9 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 /**
- * Captura o elemento completo usando CDP (chrome.debugger).
- * Requer permissão "debugger" no manifest.
+ * O Firefox aceita um retângulo do documento diretamente em captureTab.
  */
-async function captureAndDownloadElementViaCDP({ tabId, pageRect, suggestedName, includeDataUrl = false, doDownload = true }) {
+async function captureAndDownloadElement({ tabId, pageRect, suggestedName, includeDataUrl = false, doDownload = true }) {
   if (!pageRect || typeof pageRect.x !== "number") {
     throw new Error("pageRect inválido enviado pelo content script.");
   }
@@ -180,56 +185,105 @@ async function captureAndDownloadElementViaCDP({ tabId, pageRect, suggestedName,
     x: Math.max(0, Math.floor(pageRect.x)),
     y: Math.max(0, Math.floor(pageRect.y)),
     width: Math.max(1, Math.ceil(pageRect.width)),
-    height: Math.max(1, Math.ceil(pageRect.height)),
-    scale: 1
+    height: Math.max(1, Math.ceil(pageRect.height))
   };
 
-  const dataUrl = await withDebugger(tabId, async (send) => {
-    await send("Page.enable");
-
-    // Em páginas com elementos muito altos, um único clip grande pode gerar
-    // repetição do viewport. Capturamos em faixas e unimos no worker.
-    const maxStripeHeight = 1024;
-    const stripes = [];
-
-    for (let offset = 0; offset < clip.height; offset += maxStripeHeight) {
-      const stripeHeight = Math.min(maxStripeHeight, clip.height - offset);
-
-      const result = await send("Page.captureScreenshot", {
-        format: "png",
-        fromSurface: true,
-        captureBeyondViewport: true,
-        clip: {
-          x: clip.x,
-          y: clip.y + offset,
-          width: clip.width,
-          height: stripeHeight,
-          scale: 1
-        }
-      });
-
-      stripes.push(result.data);
-    }
-
-    if (stripes.length === 1) {
-      return `data:image/png;base64,${stripes[0]}`;
-    }
-
-    return await stitchPngBase64StripesToDataUrl(stripes, clip.width, clip.height);
-  });
+  const dataUrl = ext.tabs.captureTab
+    ? await ext.tabs.captureTab(tabId, { format: "png", rect: clip })
+    : await captureViaCDP(tabId, clip);
 
   const downloadId = doDownload
-    ? await ext.downloads.download({
-        url: dataUrl,
-        filename,
-        saveAs: true
-      })
+    ? await ext.downloads.download({ url: dataUrl, filename, saveAs: true })
     : null;
 
-  return {
-    downloadId,
-    ...(includeDataUrl ? { dataUrl } : null)
-  };
+  return { downloadId, ...(includeDataUrl ? { dataUrl } : null) };
+}
+
+async function captureViaCDP(tabId, clip) {
+  return withDebugger(tabId, async (send) => {
+    await send("Page.enable");
+
+    const { cssLayoutViewport, cssVisualViewport } = await send("Page.getLayoutMetrics");
+    // O DOM usa pixels CSS e o recorte do CDP usa pixels independentes do dispositivo.
+    const zoom = cssVisualViewport.zoom || await ext.tabs.getZoom(tabId);
+    const scaledClip = {
+      x: Math.floor(clip.x * zoom),
+      y: Math.floor(clip.y * zoom),
+      width: Math.ceil(clip.width * zoom),
+      height: Math.ceil(clip.height * zoom),
+      scale: 1
+    };
+    if (clip.height > cssLayoutViewport.clientHeight &&
+        clip.x + clip.width <= cssLayoutViewport.clientWidth) {
+      const stitched = await captureVisibleSections(tabId, send, clip);
+      if (stitched) return stitched;
+    }
+
+    const result = await send("Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+      captureBeyondViewport: true,
+      clip: scaledClip
+    });
+    return `data:image/png;base64,${result.data}`;
+  });
+}
+
+async function captureVisibleSections(tabId, send, clip) {
+  async function viewportAt(left, top) {
+    const [frame] = await ext.scripting.executeScript({
+      target: { tabId },
+      func: async (x, y) => {
+        if (y !== null) {
+          window.scrollTo({ left: x, top: y, behavior: "instant" });
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }
+        return { x: scrollX, y: scrollY, height: innerHeight, scale: devicePixelRatio };
+      },
+      args: [left, top]
+    });
+    return frame.result;
+  }
+
+  const initial = await viewportAt(null, null);
+  const scale = initial.scale;
+  const canvas = new OffscreenCanvas(Math.round(clip.width * scale), Math.round(clip.height * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  // A sobreposição deixa o cabeçalho fixo acima da parte nova de cada captura.
+  const margin = Math.floor(initial.height / 5);
+  let written = 0;
+  try {
+    while (written < canvas.height) {
+      const next = clip.y + written / scale;
+      const view = await viewportAt(0, Math.max(0, next - margin));
+      const sx = Math.round((clip.x - view.x) * scale);
+      const sy = Math.round((next - view.y) * scale);
+      if (sy < 0 || sy >= view.height * scale || sx < 0) return null;
+
+      const { data } = await send("Page.captureScreenshot", {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport: false
+      });
+      const response = await fetch(`data:image/png;base64,${data}`);
+      const bitmap = await createImageBitmap(await response.blob());
+      try {
+        const rows = Math.min(bitmap.height - sy, canvas.height - written);
+        if (rows <= 0 || sx + canvas.width > bitmap.width) return null;
+        ctx.drawImage(bitmap, sx, sy, canvas.width, rows, 0, written, canvas.width, rows);
+        written += rows;
+      } finally {
+        bitmap.close();
+      }
+    }
+  } finally {
+    await viewportAt(initial.x, initial.y);
+  }
+
+  const png = await canvas.convertToBlob({ type: "image/png" });
+  return `data:image/png;base64,${await blobToBase64(png)}`;
 }
 
 async function captureAndDownloadElementWithFallback({
@@ -264,7 +318,7 @@ async function captureAndDownloadElementWithFallback({
   }
 
   try {
-    const cdpResult = await captureAndDownloadElementViaCDP({
+    const elementResult = await captureAndDownloadElement({
       tabId,
       pageRect,
       suggestedName,
@@ -273,11 +327,11 @@ async function captureAndDownloadElementWithFallback({
     });
 
     return {
-      ...cdpResult,
-      captureMethod: "cdp"
+      ...elementResult,
+      captureMethod: ext.tabs.captureTab ? "capture-tab" : "cdp"
     };
   } catch (err) {
-    console.warn("[DOM Selector] CDP falhou, usando captureVisibleTab:", err);
+    console.warn("[DOM Selector] Captura do elemento falhou, usando captureVisibleTab:", err);
 
     const fallbackResult = await captureAndDownloadVisibleTab({
       windowId,
@@ -373,45 +427,6 @@ async function cropDataUrlToViewportRect(dataUrl, rect, devicePixelRatio = 1) {
   } catch {
     return dataUrl;
   }
-}
-
-async function stitchPngBase64StripesToDataUrl(stripes, width, height) {
-  if (!globalThis.OffscreenCanvas || !globalThis.createImageBitmap) {
-    throw new Error("OffscreenCanvas/createImageBitmap indisponível para unir capturas.");
-  }
-
-  const canvas = new OffscreenCanvas(width, height);
-  const ctx = canvas.getContext("2d", { alpha: true });
-  if (!ctx) throw new Error("Falha ao obter contexto 2D para montar captura.");
-
-  let drawY = 0;
-
-  for (const base64 of stripes) {
-    const blob = base64ToBlob(base64, "image/png");
-    const bitmap = await createImageBitmap(blob);
-
-    ctx.drawImage(bitmap, 0, drawY);
-    drawY += bitmap.height;
-
-    if (typeof bitmap.close === "function") {
-      bitmap.close();
-    }
-  }
-
-  const mergedBlob = await canvas.convertToBlob({ type: "image/png" });
-  const mergedBase64 = await blobToBase64(mergedBlob);
-  return `data:image/png;base64,${mergedBase64}`;
-}
-
-function base64ToBlob(base64, mimeType) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-
-  return new Blob([bytes], { type: mimeType });
 }
 
 async function blobToBase64(blob) {
